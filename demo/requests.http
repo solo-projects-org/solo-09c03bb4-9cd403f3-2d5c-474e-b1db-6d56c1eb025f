@@ -1,0 +1,61 @@
+### 钻孔岩芯箱目录补录服务 — API 请求样例
+### 启动: docker compose up --build
+### 文档: http://localhost:8000/docs
+
+### 健康检查
+GET http://localhost:8000/health
+
+### 1. 报送清单（同孔 POST 同清单号会 409，换报用 PUT）
+POST http://localhost:8000/boreholes/ZK-01/manifests/QD-1
+Content-Type: application/json
+
+{
+  "manifest_no": "QD-1",
+  "box_nos": ["A", "B", "C"]
+}
+
+### 2. 第二份清单：同孔同箱号视为同一节点，关系合并
+POST http://localhost:8000/boreholes/ZK-01/manifests/QD-2
+Content-Type: application/json
+
+{
+  "manifest_no": "QD-2",
+  "box_nos": ["C", "D"]
+}
+
+### 3. 清单内重复箱号只算一箱（返回 duplicate_boxes 提示）
+POST http://localhost:8000/boreholes/ZK-01/manifests/QD-X
+Content-Type: application/json
+
+{
+  "manifest_no": "QD-X",
+  "box_nos": ["A", "B", "B", "C"]
+}
+
+### 4. 查位：最早/最晚排位相同 → catalogable=true 可补录
+GET http://localhost:8000/boreholes/ZK-01/boxes/B/position
+
+### 5. 查该孔全部现行箱子的排位区间
+GET http://localhost:8000/boreholes/ZK-01/boxes
+
+### 6. 整份换报（成功）
+PUT http://localhost:8000/boreholes/ZK-03/manifests/QD-5
+Content-Type: application/json
+
+{
+  "manifest_no": "QD-5",
+  "box_nos": ["A", "X", "C"]
+}
+
+### 7. 换报成环 → 409，返回环上箱号与每条关系出自哪份清单
+### 前置: QD-6=[A,B], QD-7=[B,C]；把 QD-7 换成 [B,C,A] 形成 A→B→C→A
+PUT http://localhost:8000/boreholes/ZK-04/manifests/QD-7
+Content-Type: application/json
+
+{
+  "manifest_no": "QD-7",
+  "box_nos": ["B", "C", "A"]
+}
+
+### 8. 查看现行清单（留档）
+GET http://localhost:8000/boreholes/ZK-04/manifests
