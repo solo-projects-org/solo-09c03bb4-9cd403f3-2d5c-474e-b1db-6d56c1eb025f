@@ -59,3 +59,66 @@ Content-Type: application/json
 
 ### 8. 查看现行清单（留档）
 GET http://localhost:8000/boreholes/ZK-04/manifests
+
+### ============== 测长单与采取率区间 ==============
+
+### 9. 现行清单建档（B1/B2/B3 三箱）
+PUT http://localhost:8000/boreholes/ZK-10/manifests/QD-10
+Content-Type: application/json
+
+{
+  "manifest_no": "QD-10",
+  "box_nos": ["B1", "B2", "B3"]
+}
+
+### 10. 整份报送测长单（每孔一份；长度均为整数厘米，进尺为正、实测非负）
+PUT http://localhost:8000/boreholes/ZK-10/length-sheet
+Content-Type: application/json
+
+{
+  "runs": [
+    {"run_no": "R1", "footage_cm": 100},
+    {"run_no": "R2", "footage_cm": 100}
+  ],
+  "boxes": [
+    {"box_no": "B1", "measured_cm": 50, "candidate_runs": ["R1", "R2"]},
+    {"box_no": "B2", "measured_cm": 80, "candidate_runs": ["R2"]},
+    {"box_no": "B3", "measured_cm": 0, "candidate_runs": ["R1", "R2"]}
+  ]
+}
+
+### 11. 查回次采取率可达区间（最短/最长岩芯长度与各自采取率）
+GET http://localhost:8000/boreholes/ZK-10/runs/R2/recovery
+
+### 12. 读取已提交测长单（留档）
+GET http://localhost:8000/boreholes/ZK-10/length-sheet
+
+### 13. 整单长度对不上（B1=15 只能装进尺 10 的 R1）→ status=infeasible，不出采取率
+PUT http://localhost:8000/boreholes/ZK-11/length-sheet
+Content-Type: application/json
+
+{
+  "runs": [
+    {"run_no": "R1", "footage_cm": 10},
+    {"run_no": "R2", "footage_cm": 10}
+  ],
+  "boxes": [
+    {"box_no": "B1", "measured_cm": 15, "candidate_runs": ["R1"]},
+    {"box_no": "B2", "measured_cm": 5, "candidate_runs": ["R2"]}
+  ]
+}
+
+### 14. 缺档箱：现行清单只有 B1、B2，测长单含 B3 → status=missing_boxes
+### 前置: PUT /boreholes/ZK-12/manifests/QD-12 box_nos=["B1","B2"]
+GET http://localhost:8000/boreholes/ZK-12/runs/R2/recovery
+
+### 15. 更正失败示例：进尺非正 → 422，原单保留
+PUT http://localhost:8000/boreholes/ZK-13/length-sheet
+Content-Type: application/json
+
+{
+  "runs": [{"run_no": "R1", "footage_cm": 0}],
+  "boxes": [
+    {"box_no": "B1", "measured_cm": 40, "candidate_runs": ["R1"]}
+  ]
+}

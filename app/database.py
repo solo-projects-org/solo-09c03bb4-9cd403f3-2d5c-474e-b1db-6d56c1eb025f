@@ -63,6 +63,45 @@ CREATE TABLE IF NOT EXISTS current_relations (
 
 CREATE INDEX IF NOT EXISTS idx_relations_bh ON current_relations(borehole_id);
 CREATE INDEX IF NOT EXISTS idx_boxes_bh ON current_boxes(borehole_id);
+
+-- 测长单：每个钻孔至多一份（整份报送 / 整份更正，旧单在事务内替换）
+CREATE TABLE IF NOT EXISTS length_sheets (
+    id          INTEGER PRIMARY KEY,
+    borehole_id TEXT NOT NULL UNIQUE,
+    run_count   INTEGER NOT NULL,          -- 回次条数
+    box_count   INTEGER NOT NULL,          -- 测长箱条数
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- 测长单上的回次：进尺（正整数厘米）
+CREATE TABLE IF NOT EXISTS length_sheet_runs (
+    id          INTEGER PRIMARY KEY,
+    sheet_id    INTEGER NOT NULL REFERENCES length_sheets(id) ON DELETE CASCADE,
+    run_no      TEXT NOT NULL,
+    footage_cm  INTEGER NOT NULL CHECK (footage_cm > 0),
+    UNIQUE (sheet_id, run_no)
+);
+
+-- 测长单上的箱子：实测长度（非负整数厘米）与可能所属回次
+CREATE TABLE IF NOT EXISTS length_sheet_boxes (
+    id           INTEGER PRIMARY KEY,
+    sheet_id     INTEGER NOT NULL REFERENCES length_sheets(id) ON DELETE CASCADE,
+    box_no       TEXT NOT NULL,
+    measured_cm  INTEGER NOT NULL CHECK (measured_cm >= 0),
+    UNIQUE (sheet_id, box_no)
+);
+
+-- 箱可能装了哪些回次的岩芯（多对多）
+CREATE TABLE IF NOT EXISTS length_sheet_box_runs (
+    id          INTEGER PRIMARY KEY,
+    box_row_id  INTEGER NOT NULL REFERENCES length_sheet_boxes(id) ON DELETE CASCADE,
+    run_no      TEXT NOT NULL,
+    UNIQUE (box_row_id, run_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sheet_runs ON length_sheet_runs(sheet_id);
+CREATE INDEX IF NOT EXISTS idx_sheet_boxes ON length_sheet_boxes(sheet_id);
+CREATE INDEX IF NOT EXISTS idx_sheet_box_runs ON length_sheet_box_runs(box_row_id);
 """
 
 

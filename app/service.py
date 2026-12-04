@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from typing import List, Tuple
 
-from . import graph
+from . import allocation, graph
 from .graph import CyclicError
 
 
@@ -258,3 +258,251 @@ def list_manifests(conn: sqlite3.Connection, borehole_id: str) -> List[dict]:
             }
         )
     return out
+
+
+# ----------------------------- 测长单 -----------------------------
+
+def submit_length_sheet(
+    conn: sqlite3.Connection, borehole_id: str, payload
+) -> dict:
+    """整份报送/更正该孔的测长单（每孔至多一份），单事务替换。
+
+    报送时只做单据自身的结构与取值校验（已由 Pydantic 完成）；
+    缺档箱核对与整单可行性在查询时对照现行清单判定，单据一律留档。
+    更正失败（事务内任何异常）整体回滚，原单保持不变。
+    """
+    runs = [(r.run_no, r.footage_cm) for r in payload.runs]
+    boxes = [
+        (b.box_no, b.measured_cm, list(b.candidate_runs)) for b in payload.boxes
+    ]
+    total_footage = sum(f for _, f in runs)
+    total_measured = sum(m for _, m, _ in boxes)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT id FROM length_sheets WHERE borehole_id=?", (borehole_id,)
+        ).fetchone()
+        action = "replaced" if existing is not None else "created"
+        if existing is not None:
+            sheet_id = existing["id"]
+            # 级联删除 runs/boxes/box_runs（foreign_keys=ON）
+            conn.execute("DELETE FROM length_sheets WHERE id=?", (sheet_id,))
+        cur = conn.execute(
+            "INSERT INTO length_sheets(borehole_id, run_count, box_count) "
+            "VALUES (?, ?, ?)",
+            (borehole_id, len(runs), len(boxes)),
+        )
+        sheet_id = cur.lastrowid
+
+        conn.executemany(
+            "INSERT INTO length_sheet_runs(sheet_id, run_no, footage_cm) "
+            "VALUES (?, ?, ?)",
+            [(sheet_id, rno, footage) for rno, footage in runs],
+        )
+        for box_no, measured, cand_runs in boxes:
+            brow = conn.execute(
+                "INSERT INTO length_sheet_boxes"
+                "(sheet_id, box_no, measured_cm) VALUES (?, ?, ?)",
+                (sheet_id, box_no, measured),
+            )
+            box_row_id = brow.lastrowid
+            conn.executemany(
+                "INSERT INTO length_sheet_box_runs(box_row_id, run_no) "
+                "VALUES (?, ?)",
+                [(box_row_id, rno) for rno in cand_runs],
+            )
+
+        row = conn.execute(
+            "SELECT updated_at FROM length_sheets WHERE id=?", (sheet_id,)
+        ).fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return {
+        "borehole_id": borehole_id,
+        "action": action,
+        "run_count": len(runs),
+        "box_count": len(boxes),
+        "total_footage_cm": total_footage,
+        "total_measured_cm": total_measured,
+        "runs": [r.model_dump() for r in payload.runs],
+        "boxes": [b.model_dump() for b in payload.boxes],
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_length_sheet(conn: sqlite3.Connection, borehole_id: str) -> dict:
+    """读取该孔已提交的测长单（留档查看）；无单 → 404。"""
+    sheet = conn.execute(
+        "SELECT id, run_count, box_count, updated_at FROM length_sheets "
+        "WHERE borehole_id=?",
+        (borehole_id,),
+    ).fetchone()
+    if sheet is None:
+        raise NotFoundError(f"钻孔 {borehole_id} 还没有已提交的测长单")
+    runs = [
+        {"run_no": r["run_no"], "footage_cm": r["footage_cm"]}
+        for r in conn.execute(
+            "SELECT run_no, footage_cm FROM length_sheet_runs "
+            "WHERE sheet_id=? ORDER BY id",
+            (sheet["id"],),
+        ).fetchall()
+    ]
+    boxes = []
+    for b in conn.execute(
+        "SELECT id, box_no, measured_cm FROM length_sheet_boxes "
+        "WHERE sheet_id=? ORDER BY id",
+        (sheet["id"],),
+    ).fetchall():
+        cand = [
+            r["run_no"]
+            for r in conn.execute(
+                "SELECT run_no FROM length_sheet_box_runs WHERE box_row_id=? "
+                "ORDER BY id",
+                (b["id"],),
+            ).fetchall()
+        ]
+        boxes.append(
+            {
+                "box_no": b["box_no"],
+                "measured_cm": b["measured_cm"],
+                "candidate_runs": cand,
+            }
+        )
+    return {
+        "borehole_id": borehole_id,
+        "run_count": sheet["run_count"],
+        "box_count": sheet["box_count"],
+        "runs": runs,
+        "boxes": boxes,
+        "updated_at": sheet["updated_at"],
+    }
+
+
+def _load_sheet_payload(
+    conn: sqlite3.Connection, borehole_id: str
+) -> Tuple[list, dict, list, dict, dict]:
+    """在同一连接内读已提交测长单，返回流网络所需的五个结构。
+
+    无单时抛 NotFoundError。
+    """
+    sheet = conn.execute(
+        "SELECT id FROM length_sheets WHERE borehole_id=?", (borehole_id,)
+    ).fetchone()
+    if sheet is None:
+        raise NotFoundError(f"钻孔 {borehole_id} 还没有已提交的测长单")
+    sheet_id = sheet["id"]
+
+    run_rows = conn.execute(
+        "SELECT run_no, footage_cm FROM length_sheet_runs WHERE sheet_id=? "
+        "ORDER BY id",
+        (sheet_id,),
+    ).fetchall()
+    runs = [r["run_no"] for r in run_rows]
+    footage = {r["run_no"]: r["footage_cm"] for r in run_rows}
+
+    box_rows = conn.execute(
+        "SELECT id, box_no, measured_cm FROM length_sheet_boxes "
+        "WHERE sheet_id=? ORDER BY id",
+        (sheet_id,),
+    ).fetchall()
+    boxes = [b["box_no"] for b in box_rows]
+    measured = {b["box_no"]: b["measured_cm"] for b in box_rows}
+    candidates: dict[str, list[str]] = {}
+    for b in box_rows:
+        cand = [
+            r["run_no"]
+            for r in conn.execute(
+                "SELECT run_no FROM length_sheet_box_runs WHERE box_row_id=? "
+                "ORDER BY id",
+                (b["id"],),
+            ).fetchall()
+        ]
+        candidates[b["box_no"]] = cand
+    return runs, footage, boxes, measured, candidates
+
+
+def get_recovery(
+    conn: sqlite3.Connection, borehole_id: str, run_no: str
+) -> dict:
+    """查某回次在整单所有可行分摊中的最短/最长岩芯长度与采取率。
+
+    全程使用同一连接并包在单个只读事务里（钉住同一个 WAL 已提交快照），
+    测长单与现行清单一定来自同一已提交状态。
+    - 有箱未见于该孔任何现行清单 → status=missing_boxes，列出缺档箱号，不出采取率；
+    - 箱号齐全但整单无法分摊 → status=infeasible，不出采取率；
+    - 两种情况测长单均保留。无测长单或回次未登记 → 404。
+    """
+    conn.execute("BEGIN")
+    try:
+        runs, footage, boxes, measured, candidates = _load_sheet_payload(
+            conn, borehole_id
+        )
+        if run_no not in footage:
+            raise NotFoundError(
+                f"钻孔 {borehole_id} 的测长单中没有回次 {run_no}"
+            )
+
+        # 现行清单中的箱子集合（同一已提交状态）
+        current_boxes = {
+            r["box_no"]
+            for r in conn.execute(
+                "SELECT box_no FROM current_boxes WHERE borehole_id=?",
+                (borehole_id,),
+            ).fetchall()
+        }
+    finally:
+        # 只读事务：无论正常结束还是抛 404 都释放快照
+        conn.execute("COMMIT")
+    missing = sorted(b for b in boxes if b not in current_boxes)
+    if missing:
+        return {
+            "borehole_id": borehole_id,
+            "run_no": run_no,
+            "status": "missing_boxes",
+            "recovery": None,
+            "missing_boxes": missing,
+            "message": (
+                "测长单上有箱子未见于该孔任何现行清单，缺档箱号见 "
+                "missing_boxes；测长单已保留，本次不出采取率"
+            ),
+        }
+
+    if not allocation.feasible_allocation(
+        runs, footage, boxes, measured, candidates
+    ):
+        return {
+            "borehole_id": borehole_id,
+            "run_no": run_no,
+            "status": "infeasible",
+            "recovery": None,
+            "missing_boxes": None,
+            "message": (
+                "箱号齐全但整单无法分摊：各箱实测长度无法在可能所属回次内全部分完"
+                "且不超过各回次进尺（长度对不上）；测长单已保留，本次不出采取率"
+            ),
+        }
+
+    shortest, longest = allocation.run_length_bounds(
+        runs, footage, boxes, measured, candidates, run_no
+    )
+    denom = footage[run_no]
+    recovery = {
+        "run_no": run_no,
+        "footage_cm": denom,
+        "min_core_cm": shortest,
+        "max_core_cm": longest,
+        "min_recovery_rate": round(shortest / denom, 6),
+        "max_recovery_rate": round(longest / denom, 6),
+    }
+    return {
+        "borehole_id": borehole_id,
+        "run_no": run_no,
+        "status": "ok",
+        "recovery": recovery,
+        "missing_boxes": None,
+        "message": "整单可分摊，区间为所有可行分摊中该回次实际可达的最短/最长值",
+    }
